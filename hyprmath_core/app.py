@@ -618,20 +618,24 @@ def draw(stdscr: curses.window, state: AppState) -> None:
         tape_top = max(1, prompt_row - tape_h)
     tape_bottom = tape_top + tape_h
 
-    # Header + close button (draw body and [x] separately so colors don't leave a stray "]").
+    # Header + close button. Clear the row first so a prior "]" cannot ghost.
     title = " hyprmath "
     mode = " HIST " if hist_view else f" {PAD_LABELS.get(state.pad_mode, state.pad_mode).upper()[:4]} "
     mem = f" M={format_number(state.ctx.memory)} " if state.ctx.memory is not None else ""
     angle = f" {state.ctx.angle.upper()} "
     close_label = "[x]"
-    close_x = max(0, width - len(close_label) - 1)
-    left = f"{title}{mode}{angle}{mem}"[: max(0, close_x - 1)].ljust(max(0, close_x))
+    # Keep one blank column after [x] (and avoid the often-unwritable final cell).
+    close_x = max(0, width - len(close_label) - 2)
+    left = f"{title}{mode}{angle}{mem}"[:close_x].ljust(close_x)
     try:
+        stdscr.move(0, 0)
+        stdscr.clrtoeol()
         stdscr.attron(curses.color_pair(2) | curses.A_BOLD)
-        stdscr.addstr(0, 0, left[:close_x])
+        if close_x > 0:
+            stdscr.addstr(0, 0, left)
         stdscr.attroff(curses.color_pair(2) | curses.A_BOLD)
         stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
-        stdscr.addstr(0, close_x, close_label[: max(0, width - close_x)])
+        stdscr.addstr(0, close_x, close_label)
         stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
         state.hits.append(Hit(0, close_x, 1, close_x + len(close_label), "quit"))
     except curses.error:
@@ -932,8 +936,18 @@ def handle_key(state: AppState, key: int) -> bool:
     return True
 
 
-def curses_main(stdscr: curses.window) -> None:
-    curses.curs_set(1)
+def seed_demo_state(state: AppState) -> None:
+    """Populate a short tape for README / promo screenshots."""
+    demos = ("200-10%", "12+8", "sqrt(144)", "5*9")
+    for expr in demos:
+        set_input(state, expr)
+        run_expression(state)
+    state.status = "= 45"
+    state.error = ""
+
+
+def curses_main(stdscr: curses.window, *, demo: bool = False) -> None:
+    curses.curs_set(0 if demo else 1)
     stdscr.keypad(True)
     stdscr.timeout(-1)
     # Enable mouse clicks for the pad (terminals that support it, e.g. kitty).
@@ -942,6 +956,8 @@ def curses_main(stdscr: curses.window) -> None:
     init_colors()
     state = AppState()
     state.status = "ready"
+    if demo:
+        seed_demo_state(state)
 
     while True:
         draw(stdscr, state)
@@ -964,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
         print("hyprmath — terminal calculator tape")
         print("Usage: hyprmath")
         print("       hyprmath -e '2+2'     evaluate once and print")
+        print("       hyprmath --demo       seed sample tape (screenshot helper)")
         print("       hyprmath --version")
         return 0
     if argv in (["-v"], ["--version"]):
@@ -981,12 +998,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(format_number(value))
         return 0
-    if argv:
+    demo = argv == ["--demo"]
+    if argv and not demo:
         print("unknown arguments; try hyprmath --help", file=sys.stderr)
         return 2
 
     try:
-        curses.wrapper(curses_main)
+        curses.wrapper(lambda stdscr: curses_main(stdscr, demo=demo))
     except KeyboardInterrupt:
         pass
     return 0
