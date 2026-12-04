@@ -18,7 +18,7 @@ PAD_LABELS = {"std": "Standard", "sci": "Scientific", "hist": "History"}
 
 
 HELP_LINES = (
-    "Enter/= evaluate   click pad or type   Tab cycles views",
+    "Enter/=   more math continues until C/CE   Tab cycles views",
     "History: Up/Down select   Ctrl+Y copy selection   PgUp/PgDn scroll",
     "Esc clear entry / clear all   F2 deg  F3 rad  F4 grad",
     "Memory: pad or Ctrl+S/R/P/Q/L   Quit: [x] or q (empty)",
@@ -57,6 +57,13 @@ class AppState:
     pad_mode: PadMode = "std"
     hits: list[Hit] = field(default_factory=list)
     hist_sel: int | None = None  # selected history entry index (History tab)
+    # Last result is in the entry. Further math composes with it until C/CE.
+    held_result: bool = False
+    # Previous answer is still the left operand, even if the entry was emptied
+    # without C/CE. A leading "-" is subtraction, not a new negative number.
+    chain_ans: bool = False
+    # Entry was composed onto that result, so "68*clear" can still run clear.
+    composed_from_result: bool = False
 
 
 # Standard pad — ASCII labels only so cell width stays stable in every terminal.
@@ -258,7 +265,120 @@ def clipboard_paste() -> str:
         return ""
 
 
+# Binary operators append to the held result. Anything else is composed with it.
+_CONTINUE_OPS = frozenset("+-*/^%×÷−")
+
+_FN_NAMES = frozenset({
+    "sin", "cos", "tan", "asin", "acos", "atan",
+    "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+    "ln", "log", "sqrt", "cbrt", "abs", "floor", "ceil",
+    "fact", "factorial", "mod", "root", "sqr", "sq", "recip", "inv",
+})
+
+# Whole-line commands. Also recognized as the suffix of a composed entry
+# ("68*clear") so typing one still works while a result is showing.
+_LINE_COMMANDS = frozenset({
+    "q", "quit", "exit",
+    "help", "?",
+    "clear", "c",
+    "deg", "rad", "grad",
+    "ms", "mr", "m+", "m-", "mc",
+})
+
+
+def _held_base(current: str) -> str:
+    """Parenthesize negatives so the next operator applies to the value."""
+    if current.startswith("-"):
+        return f"({current})"
+    return current
+
+
+def _opening_function(text: str) -> str | None:
+    """Return the function name when text is exactly 'sin(' or similar."""
+    if len(text) < 2 or not text.endswith("("):
+        return None
+    name = text[:-1].lower()
+    if name in _FN_NAMES and text[:-1].isalpha():
+        return name
+    return None
+
+
+def _compose_held(current: str, text: str) -> str:
+    """Build the next expression from a held result and the text just entered."""
+    body = text.lstrip()
+    base = _held_base(current)
+    if not body:
+        return current + text
+    if body[0] in _CONTINUE_OPS:
+        return base + body
+    fn = _opening_function(body)
+    if fn is not None:
+        return f"{fn}({current})"
+    if body[0] == ")":
+        return base + body
+    return base + "*" + body
+
+
+def _wrap_typed_function(current: str) -> str | None:
+    """Turn '68*sin' plus a typed '(' into 'sin(68)'."""
+    star = current.rfind("*")
+    if star <= 0:
+        return None
+    name = current[star + 1:]
+    key = name.lower()
+    if key not in _FN_NAMES or not name.isalpha():
+        return None
+    return f"{key}({current[:star]})"
+
+
+def _composed_command(state: AppState, text: str) -> str | None:
+    if not state.composed_from_result:
+        return None
+    star = text.find("*")
+    if star < 0:
+        return None
+    cmd = text[star + 1:].lower()
+    if cmd not in _LINE_COMMANDS:
+        return None
+    left = text[:star]
+    if left.startswith("(") and left.endswith(")") and left.count("(") == 1:
+        left = left[1:-1]
+    try:
+        float(left)
+    except ValueError:
+        return None
+    return cmd
+
+
 def insert_text(state: AppState, text: str) -> None:
+    if (
+        state.chain_ans
+        and not state.input
+        and state.cursor == 0
+        and text
+        and text.lstrip()
+    ):
+        # Entry is blank, but Clear hasn't been pressed: "-3" means ans-3.
+        text = _compose_held(format_number(state.ctx.ans), text.lstrip())
+        state.composed_from_result = True
+    elif state.held_result and text and state.cursor == len(state.input):
+        text = _compose_held(state.input, text)
+        state.input = ""
+        state.cursor = 0
+        state.held_result = False
+        state.composed_from_result = True
+    elif state.held_result and text:
+        state.held_result = False
+    elif (
+        state.composed_from_result
+        and text == "("
+        and state.cursor == len(state.input)
+    ):
+        wrapped = _wrap_typed_function(state.input)
+        if wrapped is not None:
+            text = wrapped
+            state.input = ""
+            state.cursor = 0
     state.input = state.input[: state.cursor] + text + state.input[state.cursor :]
     state.cursor += len(text)
     state.recall_index = None
@@ -269,13 +389,19 @@ def set_input(state: AppState, text: str) -> None:
     state.input = text
     state.cursor = len(text)
     state.error = ""
+    state.held_result = False
+    state.chain_ans = False
+    state.composed_from_result = False
 
 
 def run_expression(state: AppState) -> None:
     text = state.input.strip()
     if not text:
         return
-    lower = text.lower()
+    # The result is already on the tape. Enter again should not log it twice.
+    if state.held_result and state.history and text == state.history[-1][1]:
+        return
+    lower = _composed_command(state, text) or text.lower()
     if lower in {"q", "quit", "exit"}:
         raise SystemExit(0)
     if lower in {"help", "?"}:
@@ -338,7 +464,10 @@ def run_expression(state: AppState) -> None:
     state.history.append((text, rendered))
     if len(state.history) > 500:
         state.history = state.history[-500:]
-    set_input(state, "")
+    # Leave the result in the entry so the next operator continues from it.
+    set_input(state, rendered)
+    state.held_result = True
+    state.chain_ans = True
     state.status = f"= {rendered}"
     state.error = ""
     state.recall_index = None
@@ -365,6 +494,10 @@ def apply_unary_wrap(state: AppState, fn_name: str) -> None:
 
 def toggle_negate(state: AppState) -> None:
     text = state.input
+    if state.held_result and text:
+        set_input(state, text[1:] if text.startswith("-") else f"-{text}")
+        state.held_result = True
+        return
     if not text:
         insert_text(state, "-")
         return
@@ -406,6 +539,7 @@ def apply_button(state: AppState, op: str) -> bool:
         state.error = ""
         return True
     if op == "del":
+        state.held_result = False
         if state.cursor > 0:
             state.input = state.input[: state.cursor - 1] + state.input[state.cursor :]
             state.cursor -= 1
@@ -872,6 +1006,7 @@ def handle_key(state: AppState, key: int) -> bool:
 
     if key == curses.KEY_DC:
         if state.cursor < len(state.input):
+            state.held_result = False
             state.input = state.input[: state.cursor] + state.input[state.cursor + 1 :]
             state.recall_index = None
             state.error = ""
@@ -879,12 +1014,18 @@ def handle_key(state: AppState, key: int) -> bool:
 
     if key == curses.KEY_LEFT:
         state.cursor = max(0, state.cursor - 1)
+        if state.cursor != len(state.input):
+            state.held_result = False
         return True
     if key == curses.KEY_RIGHT:
         state.cursor = min(len(state.input), state.cursor + 1)
+        if state.cursor != len(state.input):
+            state.held_result = False
         return True
     if key == curses.KEY_HOME:
         state.cursor = 0
+        if state.input:
+            state.held_result = False
         return True
     if key == curses.KEY_END:
         state.cursor = len(state.input)
@@ -920,9 +1061,11 @@ def handle_key(state: AppState, key: int) -> bool:
 
     if 32 <= key <= 126:
         ch = chr(key)
-        if ch in {"q", "Q"} and not state.input:
+        # A held result is not an in-progress expression; q and ? still work.
+        idle = not state.input or state.held_result
+        if ch in {"q", "Q"} and idle:
             return False
-        if ch == "?" and not state.input:
+        if ch == "?" and idle:
             state.show_help = not state.show_help
             state.status = "help" if state.show_help else ""
             return True
@@ -942,6 +1085,8 @@ def seed_demo_state(state: AppState) -> None:
     for expr in demos:
         set_input(state, expr)
         run_expression(state)
+    # Screenshot tape only — don't leave the last result sitting in the entry.
+    set_input(state, "")
     state.status = "= 45"
     state.error = ""
 
