@@ -7,7 +7,7 @@ Terminal calculator for Hyprland desktops — expression tape on top, clickable 
 ## Install
 
 ```bash
-git clone --branch v0.2.0 --depth 1 https://github.com/Jmartgraphix/hyprmath.git ~/.local/share/hyprluggage/hyprmath
+git clone --branch v0.2.1 --depth 1 https://github.com/Jmartgraphix/hyprmath.git ~/.local/share/hyprluggage/hyprmath
 ln -sf ~/.local/share/hyprluggage/hyprmath/hyprmath ~/.local/bin/hyprmath
 ```
 
